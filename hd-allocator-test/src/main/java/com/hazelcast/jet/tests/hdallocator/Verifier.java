@@ -17,11 +17,14 @@
 package com.hazelcast.jet.tests.hdallocator;
 
 import com.hazelcast.map.IMap;
+import com.hazelcast.query.PagingPredicate;
 import com.hazelcast.query.Predicates;
 
-import java.util.HashSet;
+import java.util.BitSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.IntFunction;
 
 import static com.hazelcast.jet.tests.common.Util.sleepSeconds;
 
@@ -29,7 +32,7 @@ import static com.hazelcast.jet.tests.common.Util.sleepSeconds;
 final class Verifier {
 
     private static final int PERIODIC_ATTEMPTS = 3;
-    private static final int BATCH_SIZE = 500;
+    private static final int PAGE_SIZE = 500;
     private static final int RETRY_DELAY_SECONDS = 5;
 
     private final Context context;
@@ -80,16 +83,7 @@ final class Verifier {
 
     private void checkMainMap() {
         IMap<Integer, byte[]> map = context.mainMap();
-        int found = 0;
-        for (int from = 0; from < context.settings.keys; from += BATCH_SIZE) {
-            Set<Integer> batch = keyRange(from, context.settings.keys);
-            Map<Integer, byte[]> values = map.getAll(batch);
-            for (int key : batch) {
-                byte[] actual = values.get(key);
-                ownerOf(key).mainModel.check(key, actual, context.disruptions());
-                found += actual == null ? 0 : 1;
-            }
-        }
+        int found = checkEveryKey(map, context.settings.keys, key -> ownerOf(key).mainModel, value -> { });
         assertEqual("main map size differs from the number of keys found", found, map.size());
     }
 
@@ -97,19 +91,8 @@ final class Verifier {
     private int[] checkIndexMapAndCountValues() {
         IMap<Integer, Long> indexMap = context.indexMap();
         int[] countPerValue = new int[Values.INDEX_VALUES];
-        int found = 0;
-        for (int from = 0; from < context.settings.indexKeys; from += BATCH_SIZE) {
-            Set<Integer> batch = keyRange(from, context.settings.indexKeys);
-            Map<Integer, Long> values = indexMap.getAll(batch);
-            for (int key : batch) {
-                Long actual = values.get(key);
-                ownerOf(key).indexModel.check(key, actual, context.disruptions());
-                if (actual != null) {
-                    countPerValue[actual.intValue()]++;
-                    found++;
-                }
-            }
-        }
+        int found = checkEveryKey(indexMap, context.settings.indexKeys, key -> ownerOf(key).indexModel,
+                value -> countPerValue[value.intValue()]++);
         assertEqual("index map size differs from the number of keys found", found, indexMap.size());
         return countPerValue;
     }
@@ -135,12 +118,28 @@ final class Verifier {
         return workers[key % workers.length];
     }
 
-    private static Set<Integer> keyRange(int from, int limit) {
-        Set<Integer> range = new HashSet<>();
-        for (int key = from; key < Math.min(limit, from + BATCH_SIZE); key++) {
-            range.add(key);
+    private <V> int checkEveryKey(IMap<Integer, V> map, int keyCount, IntFunction<KeyModel<V>> modelOf,
+                                  Consumer<V> onFound) {
+        BitSet found = new BitSet(keyCount);
+        PagingPredicate<Integer, V> paging = Predicates.pagingPredicate(PAGE_SIZE);
+        Set<Map.Entry<Integer, V>> page = map.entrySet(paging);
+        while (!page.isEmpty()) {
+            for (Map.Entry<Integer, V> entry : page) {
+                int key = entry.getKey();
+                if (key < 0 || key >= keyCount) {
+                    throw new AssertionError("unexpected key " + key + " in the map, the keys are 0 to " + (keyCount - 1));
+                }
+                modelOf.apply(key).check(key, entry.getValue(), context.disruptions());
+                onFound.accept(entry.getValue());
+                found.set(key);
+            }
+            paging.nextPage();
+            page = map.entrySet(paging);
         }
-        return range;
+        for (int key = found.nextClearBit(0); key < keyCount; key = found.nextClearBit(key + 1)) {
+            modelOf.apply(key).check(key, null, context.disruptions());
+        }
+        return found.cardinality();
     }
 
     private static void assertEqual(String what, long expected, long actual) {
